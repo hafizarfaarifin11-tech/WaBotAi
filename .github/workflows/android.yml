@@ -1,0 +1,94 @@
+name: Android CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Ekstrak ZIP proyek
+        id: prep
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf _build
+          mkdir -p _build
+
+          # Cari semua file .zip di repo (maksimal 2 level dari root)
+          ZIPS=()
+          while IFS= read -r -d '' f; do
+            ZIPS+=("$f")
+          done < <(find . -maxdepth 2 -type f -iname '*.zip' -not -path './.git/*' -not -path './_build/*' -print0)
+
+          echo "ZIP ditemukan: ${#ZIPS[@]}"
+
+          # Pilih ZIP yang berisi settings.gradle(.kts)
+          PICK=""
+          for z in "${ZIPS[@]}"; do
+            LIST="$(unzip -Z1 "$z" 2>/dev/null || true)"
+            if grep -qE '(^|/)settings\.gradle(\.kts)?$' <<< "$LIST"; then
+              PICK="$z"
+              break
+            fi
+          done
+
+          if [ -n "$PICK" ]; then
+            echo "Mengekstrak: $PICK"
+            unzip -q -o "$PICK" -d _build
+            # Ambil settings.gradle(.kts) dengan path paling dangkal
+            SETTINGS="$(find _build -type f \( -name settings.gradle.kts -o -name settings.gradle \) -not -path '*/__MACOSX/*' | awk '{ print length($0) "\t" $0 }' | sort -n | sed -n '1p' | cut -f2-)"
+            if [ -z "$SETTINGS" ]; then
+              echo "::error::settings.gradle(.kts) tidak ditemukan setelah ekstrak $PICK"
+              exit 1
+            fi
+            DIR="$(dirname "$SETTINGS")"
+          elif [ -f settings.gradle.kts ] || [ -f settings.gradle ]; then
+            echo "Tidak ada ZIP proyek, memakai file proyek yang sudah ada di root repo."
+            DIR="."
+          else
+            echo "::error::Tidak ditemukan ZIP proyek Android (yang berisi settings.gradle.kts) di repo. Upload WaAIBot.zip ke root repo."
+            exit 1
+          fi
+
+          echo "Folder proyek: $DIR"
+          ls -la "$DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Terima lisensi Android SDK
+        shell: bash
+        run: |
+          yes | "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+      - name: Build APK debug
+        working-directory: ${{ steps.prep.outputs.dir }}
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: WaAIBot-debug-apk
+          path: ${{ steps.prep.outputs.dir }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          
